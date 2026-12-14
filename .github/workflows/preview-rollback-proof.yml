@@ -1,0 +1,103 @@
+name: FG News isolated deploy and rollback
+on: workflow_dispatch
+permissions: {}
+concurrency:
+  group: preview-pages-proof
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.repository == 'filippogiannettibusiness-lab/fg-news-preview' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: |
+          sha256sum -c <<'HASHES'
+          01281d296a5947bdc467e61ef57c799aca2a2629ef04d3d246be76c749911b35  fg-proof-baseline.tar.gz
+          b02b0f0457b47d2eb0847d2c486fd9c86ba51257551e1a612f6a113b4a446df1  fg-proof-candidate.tar.gz
+          HASHES
+          mkdir -p /tmp/base /tmp/candidate /tmp/rollback /tmp/out/a /tmp/out/b
+          git archive HEAD | tar -xf - -C /tmp/base
+          rm -rf /tmp/base/.github /tmp/base/fg-proof-baseline.tar.gz /tmp/base/fg-proof-candidate.tar.gz
+          test ! -e /tmp/base/rollback-proof
+          (cd /tmp/base && find . -type f ! -name .nojekyll -print0 | sort -z | xargs -0 sha256sum) >/tmp/out/base.sha
+          for phase in candidate baseline; do
+            if [[ "$phase" == candidate ]]; then dest=candidate; pkg=a; else dest=rollback; pkg=b; fi
+            cp -a /tmp/base/. "/tmp/$dest/"
+            mkdir "/tmp/$dest/rollback-proof"
+            tar -xzf "fg-proof-$phase.tar.gz" -C "/tmp/$dest/rollback-proof"
+            (cd "/tmp/$dest" && find rollback-proof -type f ! -name .nojekyll -print0 | sort -z | xargs -0 sha256sum) >"/tmp/out/$phase.sha"
+            tar -cf "/tmp/out/$pkg/artifact.tar" -C "/tmp/$dest" .
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: preview-candidate
+          path: /tmp/out/a/artifact.tar
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: preview-rollback
+          path: /tmp/out/b/artifact.tar
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: preview-hashes
+          path: /tmp/out/*.sha
+          retention-days: 1
+  candidate:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: github-pages
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        with:
+          artifact_name: preview-candidate
+  verify-candidate:
+    needs: candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: preview-hashes
+      - run: |
+          cat base.sha candidate.sha | while read -r expected route; do
+            route="${route#./}"
+            got="$(curl -fsS --max-time 10 "https://filippogiannettibusiness-lab.github.io/fg-news-preview/$route?proof=$GITHUB_RUN_ID-candidate" | sha256sum | cut -d' ' -f1)"
+            [[ "$got" == "$expected" ]] || { echo "Mismatch at $route"; exit 1; }
+          done
+  rollback:
+    needs: [build, candidate, verify-candidate]
+    if: always() && needs.build.result == 'success' && needs.candidate.result != 'skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: github-pages
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        with:
+          artifact_name: preview-rollback
+  verify-rollback:
+    needs: rollback
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: preview-hashes
+      - run: |
+          cat base.sha baseline.sha | while read -r expected route; do
+            route="${route#./}"
+            got="$(curl -fsS --max-time 10 "https://filippogiannettibusiness-lab.github.io/fg-news-preview/$route?proof=$GITHUB_RUN_ID-rollback" | sha256sum | cut -d' ' -f1)"
+            [[ "$got" == "$expected" ]] || { echo "Mismatch at $route"; exit 1; }
+          done
