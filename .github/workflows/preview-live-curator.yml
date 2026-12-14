@@ -1,0 +1,93 @@
+name: FG News live RSS and ECB preview
+on: workflow_dispatch
+permissions: {}
+concurrency:
+  group: preview-pages-proof
+  cancel-in-progress: false
+jobs:
+  generate:
+    if: github.repository == 'filippogiannettibusiness-lab/fg-news-preview' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Run live Python acquisition and verify output
+        run: |
+          sha256sum -c <<'HASHES'
+          15174eae354d86575bf781e8519008dc2b2f8f084ce7b0de5963c84fbe311d35  fg-live-ci-code.zip
+          01281d296a5947bdc467e61ef57c799aca2a2629ef04d3d246be76c749911b35  fg-proof-baseline.tar.gz
+          HASHES
+          mkdir -p /tmp/ci/private-baseline /tmp/site
+          git archive HEAD | tar -xf - -C /tmp/site
+          rm -rf /tmp/site/.github /tmp/site/fg-proof-baseline.tar.gz /tmp/site/fg-proof-candidate.tar.gz /tmp/site/fg-live-ci-code.zip
+          test ! -e /tmp/site/live-curator
+          mkdir /tmp/site/rollback-proof
+          tar -xzf fg-proof-baseline.tar.gz -C /tmp/site/rollback-proof
+          tar -xzf fg-proof-baseline.tar.gz -C /tmp/ci/private-baseline
+          unzip -q fg-live-ci-code.zip -d /tmp/ci
+          cd /tmp/ci
+          cp baseline-support/* private-baseline/
+          python -m unittest -v test_curator.py
+          python curate.py private-baseline absent.json candidate catalog.json rates.xml
+          python curator_guard.py private-baseline candidate catalog.json checked.tar rates.xml
+          python - <<'PY'
+          import json, re
+          from datetime import date
+          from pathlib import Path
+          import curate, fx
+          catalog = json.loads(Path('catalog.json').read_text())
+          assert catalog and any(k.startswith(('Fed/', 'ECB/', 'Istat/')) for k in catalog)
+          assert curate.release.merge(catalog, catalog, date.today()) == (catalog, {})
+          home = Path('candidate/index.html').read_text()
+          anchors = re.findall(r'id="(official-[0-9a-f]+)"', home)
+          assert len(anchors) == len(set(anchors)) == len(catalog)
+          sections = [Path('candidate', name+'.html').read_text() for name in ('europe','italy','markets')]
+          assert all(sum(page.count('id="'+anchor+'"') for page in sections) == 1 for anchor in anchors)
+          observation = fx.rates(Path('rates.xml').read_bytes(), date.today())[-1][0]
+          print('Live source records:', ', '.join(sorted(catalog)))
+          print('ECB observation:', observation, '| Duplicate replay: 0 | Validated anchors:', len(anchors))
+          PY
+          rm candidate/README.md candidate/evidence-check.py
+          mv candidate /tmp/site/live-curator
+          cd /tmp/site
+          find live-curator -type f ! -name .nojekyll -print0 | sort -z | xargs -0 sha256sum >/tmp/live.sha
+          tar -cf /tmp/artifact.tar .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: live-curator-pages
+          path: /tmp/artifact.tar
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: live-curator-hashes
+          path: /tmp/live.sha
+          retention-days: 1
+  deploy:
+    needs: generate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: github-pages
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        with:
+          artifact_name: live-curator-pages
+  verify:
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: live-curator-hashes
+      - run: |
+          while read -r expected route; do
+            got="$(curl -fsS --max-time 10 "https://filippogiannettibusiness-lab.github.io/fg-news-preview/$route?proof=$GITHUB_RUN_ID" | sha256sum | cut -d' ' -f1)"
+            [[ "$got" == "$expected" ]] || { echo "Mismatch at $route"; exit 1; }
+          done < live.sha
